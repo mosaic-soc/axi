@@ -90,8 +90,28 @@ module axi_isolate #(
 
   axi_req_t [1:0]   demux_req;
   axi_resp_t [1:0]  demux_rsp;
+  logic aw_can_forward, ar_can_forward;
 
-  if (TerminateTransaction) begin
+  if (TerminateTransaction) begin : gen_terminate
+    axi_req_t demux_slv_req;
+    logic aw_select_q, ar_select_q;
+    logic aw_waiting, ar_waiting;
+
+    // Do not let the demux commit an address to port 0 that the inner isolator
+    // cannot forward. Port 1 has its own backpressure. Leave W, B and R alone.
+    always_comb begin
+      demux_slv_req = slv_req_i;
+      demux_slv_req.aw_valid = slv_req_i.aw_valid && (aw_select_q || aw_can_forward);
+      demux_slv_req.ar_valid = slv_req_i.ar_valid && (ar_select_q || ar_can_forward);
+    end
+
+    // Once the demux presents an address, keep its port until it handshakes.
+    // This also covers a stalled error request when isolation is released.
+    assign aw_waiting = (demux_req[0].aw_valid || demux_req[1].aw_valid) && !slv_resp_o.aw_ready;
+    assign ar_waiting = (demux_req[0].ar_valid || demux_req[1].ar_valid) && !slv_resp_o.ar_ready;
+    `FFLARN(aw_select_q, isolate_i, !aw_waiting, 1'b1, clk_i, rst_ni)
+    `FFLARN(ar_select_q, isolate_i, !ar_waiting, 1'b1, clk_i, rst_ni)
+
     axi_demux #(
       .AxiIdWidth     ( AxiIdWidth  ),
       .AtopSupport    ( AtopSupport ),
@@ -116,9 +136,9 @@ module axi_isolate #(
       .clk_i,
       .rst_ni,
       .test_i          ( 1'b0       ),
-      .slv_req_i,
-      .slv_aw_select_i ( isolated_o ),
-      .slv_ar_select_i ( isolated_o ),
+      .slv_req_i       ( demux_slv_req ),
+      .slv_aw_select_i ( aw_select_q   ),
+      .slv_ar_select_i ( ar_select_q   ),
       .slv_resp_o,
       .mst_reqs_o      ( demux_req ),
       .mst_resps_i     ( demux_rsp )
@@ -159,7 +179,9 @@ module axi_isolate #(
     .mst_req_o,
     .mst_resp_i,
     .isolate_i,
-    .isolated_o
+    .isolated_o,
+    .aw_can_forward_o ( aw_can_forward ),
+    .ar_can_forward_o ( ar_can_forward )
   );
 endmodule
 
@@ -175,7 +197,9 @@ module axi_isolate_inner #(
   output axi_req_t  mst_req_o,
   input  axi_resp_t mst_resp_i,
   input  logic      isolate_i,
-  output logic      isolated_o
+  output logic      isolated_o,
+  output logic      aw_can_forward_o,
+  output logic      ar_can_forward_o
 );
 
   // plus 1 in clog for accouning no open transaction, plus one bit for atomic injection
@@ -199,6 +223,16 @@ module axi_isolate_inner #(
 
   cnt_t pending_ar_d,  pending_ar_q;
   logic update_ar_cnt;
+  logic aw_full, ar_full;
+
+  // An AW can also reserve an R response for an atomic operation.
+  assign aw_full = pending_aw_q >= cnt_t'(NumPending) ||
+                   pending_ar_q >= cnt_t'(2*NumPending) || pending_w_q >= cnt_t'(NumPending);
+  assign ar_full = pending_ar_q >= cnt_t'(NumPending);
+
+  // Hold means this address was already presented and must keep its VALID.
+  assign aw_can_forward_o = (state_aw_q == Normal && !aw_full) || state_aw_q == Hold;
+  assign ar_can_forward_o = (state_ar_q == Normal && !ar_full) || state_ar_q == Hold;
 
   `FFLARN(pending_aw_q, pending_aw_d, update_aw_cnt, '0, clk_i, rst_ni)
   `FFLARN(pending_w_q, pending_w_d, update_w_cnt, '0, clk_i, rst_ni)
@@ -262,11 +296,7 @@ module axi_isolate_inner #(
     /////////////////////////////////////////////////////////////
     unique case (state_aw_q)
       Normal:  begin // Normal operation
-        // Cut valid handshake if a counter capacity is reached.  It has to check AR counter in case
-        // of atomics.  Counters are wide enough to account for injected count in the read response
-        // counter.
-        if (pending_aw_q >= cnt_t'(NumPending) || pending_ar_q >= cnt_t'(2*NumPending)
-            || (pending_w_q >= cnt_t'(NumPending))) begin
+        if (aw_full) begin
           mst_req_o.aw_valid  = 1'b0;
           slv_resp_o.aw_ready = 1'b0;
           if (isolate_i) begin
@@ -331,7 +361,7 @@ module axi_isolate_inner #(
     unique case (state_ar_q)
       Normal: begin
         // cut handshake if counter capacity is reached
-        if (pending_ar_q >= NumPending) begin
+        if (ar_full) begin
           mst_req_o.ar_valid  = 1'b0;
           slv_resp_o.ar_ready = 1'b0;
           if (isolate_i) begin
